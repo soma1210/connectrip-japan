@@ -1,8 +1,12 @@
 name: Content Hub Semi-Auto Public Export (Preview Draft PR)
 
 # Triggered by Content Hub Apps Script `dispatchPublicExportToGitHub_` via repository_dispatch.
-# NEVER auto-merges into main; always verifies G-10 (RFC 8785 JCS SHA-256) and G-12 (allowlist),
-# runs website checks, pushes a dedicated branch, and opens/updates a Draft PR for Vercel Preview.
+# Security Controls:
+#  - Concurrency lock prevents race conditions on hub-updates.json
+#  - Source authentication via HMAC-SHA256 (`HUB_DISPATCH_HMAC_SECRET`) + 10-minute replay window
+#    (hash match alone is NEVER accepted as proof of human approval)
+#  - Gate G-10 (RFC 8785 JCS SHA-256) + Gate G-12 (allowlist & forbidden-content scan)
+#  - TEST environment can only target `preview-pr`; NEVER auto-merges into `main`
 on:
   repository_dispatch:
     types: [hub-public-export]
@@ -11,9 +15,14 @@ permissions:
   contents: write
   pull-requests: write
 
+concurrency:
+  group: hub-public-export
+  cancel-in-progress: false
+
 jobs:
   reflect-and-open-draft-pr:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout main
         uses: actions/checkout@v4
@@ -26,19 +35,44 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Verify payload (G-10 JCS SHA-256 & G-12 allowlist) and reflect to hub-updates.json
+      - name: Verify source HMAC signature, G-10 JCS SHA-256, G-12 allowlist, and reflect to hub-updates.json
         id: reflect
         env:
           HUB_PAYLOAD: ${{ toJSON(github.event.client_payload) }}
+          HUB_DISPATCH_HMAC_SECRET: ${{ secrets.HUB_DISPATCH_HMAC_SECRET }}
         run: |
           node -e '
             const fs = require("node:fs");
             const crypto = require("node:crypto");
             const path = require("node:path");
 
+            const secret = process.env.HUB_DISPATCH_HMAC_SECRET || "";
+            if (!secret || secret.length < 16) {
+              throw new Error("E-WF-SECRET-MISSING: HUB_DISPATCH_HMAC_SECRET must be configured in repository secrets (fail-closed).");
+            }
+
             const payload = JSON.parse(process.env.HUB_PAYLOAD || "{}");
-            const { approval_hash, public_data } = payload;
-            if (!approval_hash || !public_data) throw new Error("Missing approval_hash or public_data");
+            const { approval_hash, public_data, target_env, dispatch_timestamp, dispatch_signature } = payload;
+            if (!approval_hash || !public_data || !target_env || !dispatch_timestamp || !dispatch_signature) {
+              throw new Error("E-WF-PAYLOAD-INVALID: Missing required dispatch fields (approval_hash, public_data, target_env, dispatch_timestamp, dispatch_signature).");
+            }
+
+            if (!["preview-pr", "production-pr"].includes(target_env)) {
+              throw new Error("E-WF-ENV-INVALID: target_env must be preview-pr or production-pr, got: " + target_env);
+            }
+
+            // 0. Source authentication & replay protection (HMAC-SHA256)
+            const tsMs = Date.parse(dispatch_timestamp);
+            if (!Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > 10 * 60 * 1000) {
+              throw new Error("E-WF-REPLAY: dispatch_timestamp is invalid or older than 10 minutes.");
+            }
+            const signedMessage = `${approval_hash}|${target_env}|${dispatch_timestamp}`;
+            const expectedHex = crypto.createHmac("sha256", secret).update(signedMessage, "utf8").digest("hex");
+            const actualHex = String(dispatch_signature).replace(/^hmac-sha256:/, "");
+            if (actualHex.length !== expectedHex.length ||
+                !crypto.timingSafeEqual(Buffer.from(expectedHex, "hex"), Buffer.from(actualHex, "hex"))) {
+              throw new Error("E-WF-AUTH-FAILED: HMAC-SHA256 dispatch signature verification failed.");
+            }
 
             // 1. G-12 Forbidden / Allowlist Check
             const PUBLIC_KEYS = ["schema_version", "article", "content", "photos", "related_articles", "tours", "sources", "approval"];
@@ -126,7 +160,7 @@ jobs:
               "import type { UpdateArticle } from \"./types\";\nimport hubUpdates from \"./hub-updates.json\";\n\nexport const UPDATE_ARTICLES: UpdateArticle[] = hubUpdates as UpdateArticle[];\n",
               "utf8"
             );
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `slug=${updateArticle.slug}\nhash=${computed}\napproval_at=${approvalAt}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `slug=${updateArticle.slug}\nhash=${computed}\napproval_at=${approvalAt}\ntarget_env=${target_env}\n`);
           '
 
       - name: Run website publish gate & SEO guard checks
@@ -138,6 +172,7 @@ jobs:
           SLUG: ${{ steps.reflect.outputs.slug }}
           HASH: ${{ steps.reflect.outputs.hash }}
           APPROVAL_AT: ${{ steps.reflect.outputs.approval_at }}
+          TARGET_ENV: ${{ steps.reflect.outputs.target_env }}
         run: |
           BRANCH="hub-publish/${SLUG}"
           git config user.name "connectrip-hub-bot"
@@ -153,5 +188,5 @@ jobs:
           if ! gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number' | grep -q '[0-9]'; then
             gh pr create --draft --base main --head "$BRANCH" \
               --title "[Hub Auto-Preview] Kansai Travel Updates: ${SLUG}" \
-              --body "Automatically generated from verified Content Hub public export.\n\n- **Slug**: \`${SLUG}\`\n- **Approval Date**: \`${APPROVAL_AT}\`\n- **Approval Hash (RFC 8785 JCS SHA-256)**: \`${HASH}\`\n- **Security Gates**: G-10 hash verified, G-12 allowlist 0 problems, \`bun run check:site\` PASS.\n\n⚠️ Human review and explicit merge approval are required for production deployment."
+              --body "Automatically generated from verified Content Hub public export (${TARGET_ENV}).\n\n- **Slug**: \`${SLUG}\`\n- **Approval Date**: \`${APPROVAL_AT}\`\n- **Approval Hash (RFC 8785 JCS SHA-256)**: \`${HASH}\`\n- **Source Authentication**: HMAC-SHA256 verified\n- **Security Gates**: G-10 hash verified, G-12 allowlist 0 problems, \`bun run check:site\` PASS.\n\n⚠️ Human review and explicit merge approval are required for production deployment."
           fi
