@@ -1,0 +1,196 @@
+name: Content Hub Semi-Auto Public Export (Preview Draft PR)
+
+# Triggered by Content Hub Apps Script `dispatchPublicExportToGitHub_` via repository_dispatch.
+# Security Controls:
+#  - Concurrency lock prevents race conditions on hub-updates.json
+#  - Source authentication via HMAC-SHA256 (`HUB_DISPATCH_HMAC_SECRET`) + 10-minute replay window
+#    (hash match alone is NEVER accepted as proof of human approval)
+#  - Gate G-10 (RFC 8785 JCS SHA-256) + Gate G-12 (allowlist & forbidden-content scan)
+#  - TEST environment can only target `preview-pr`; NEVER auto-merges into `main`
+on:
+  repository_dispatch:
+    types: [hub-public-export]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: hub-public-export
+  cancel-in-progress: false
+
+jobs:
+  reflect-and-open-draft-pr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Verify source HMAC signature, G-10 JCS SHA-256, G-12 allowlist, and reflect to hub-updates.json
+        id: reflect
+        env:
+          HUB_PAYLOAD: ${{ toJSON(github.event.client_payload) }}
+          HUB_DISPATCH_HMAC_SECRET: ${{ secrets.HUB_DISPATCH_HMAC_SECRET }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const path = require("node:path");
+
+            const secret = process.env.HUB_DISPATCH_HMAC_SECRET || "";
+            if (!secret || secret.length < 16) {
+              throw new Error("E-WF-SECRET-MISSING: HUB_DISPATCH_HMAC_SECRET must be configured in repository secrets (fail-closed).");
+            }
+
+            const payload = JSON.parse(process.env.HUB_PAYLOAD || "{}");
+            const { approval_hash, public_data, target_env, dispatch_timestamp, dispatch_signature } = payload;
+            if (!approval_hash || !public_data || !target_env || !dispatch_timestamp || !dispatch_signature) {
+              throw new Error("E-WF-PAYLOAD-INVALID: Missing required dispatch fields (approval_hash, public_data, target_env, dispatch_timestamp, dispatch_signature).");
+            }
+
+            if (!["preview-pr", "production-pr"].includes(target_env)) {
+              throw new Error("E-WF-ENV-INVALID: target_env must be preview-pr or production-pr, got: " + target_env);
+            }
+
+            // 0. Source authentication & replay protection (HMAC-SHA256)
+            const tsMs = Date.parse(dispatch_timestamp);
+            if (!Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > 10 * 60 * 1000) {
+              throw new Error("E-WF-REPLAY: dispatch_timestamp is invalid or older than 10 minutes.");
+            }
+            const signedMessage = `${approval_hash}|${target_env}|${dispatch_timestamp}`;
+            const expectedHex = crypto.createHmac("sha256", secret).update(signedMessage, "utf8").digest("hex");
+            const actualHex = String(dispatch_signature).replace(/^hmac-sha256:/, "");
+            if (actualHex.length !== expectedHex.length ||
+                !crypto.timingSafeEqual(Buffer.from(expectedHex, "hex"), Buffer.from(actualHex, "hex"))) {
+              throw new Error("E-WF-AUTH-FAILED: HMAC-SHA256 dispatch signature verification failed.");
+            }
+
+            // 1. G-12 Forbidden / Allowlist Check
+            const PUBLIC_KEYS = ["schema_version", "article", "content", "photos", "related_articles", "tours", "sources", "approval"];
+            const FORBIDDEN_KEYS = /(token|secret|api[_-]?key|password|credential|private[_-]?key|evidence|drive|notes?$|author_id|reviewer_id|approver_id|verified_by|google_account|article_id)/i;
+            const FORBIDDEN_VAL = [
+              /https?:\/\/(docs|drive|script)\.google\.com/i,
+              /googleusercontent\.com/i,
+              /\/spreadsheets\/d\//i,
+              /[^@\s"]+@[^@\s"]+\.[a-z]{2,}/i,
+              /\bCTJ-(INF|ART|KW|SRC|PHO|REL|PER|LOG)-\d{6}\b/,
+              /sha256:[0-9a-f]{64}/
+            ];
+            for (const k of Object.keys(public_data)) {
+              if (!PUBLIC_KEYS.includes(k)) throw new Error("G-12 key not allowed: " + k);
+            }
+            if (public_data.approval?.by !== "Connectrip Japan Editorial Team") throw new Error("G-12 invalid approval.by");
+            const walk = (v, p) => {
+              if (typeof v === "string") {
+                for (const re of FORBIDDEN_VAL) if (re.test(v)) throw new Error("G-12 forbidden value at " + p);
+              } else if (Array.isArray(v)) v.forEach((x, i) => walk(x, `${p}[${i}]`));
+              else if (v && typeof v === "object") {
+                for (const [k, x] of Object.entries(v)) {
+                  if (FORBIDDEN_KEYS.test(k)) throw new Error("G-12 forbidden key: " + p + "." + k);
+                  walk(x, p + "." + k);
+                }
+              }
+            };
+            walk(public_data, "$");
+
+            // 2. G-10 RFC 8785 (JCS) SHA-256 Verification
+            const norm = (v) => typeof v === "string" ? v.normalize("NFC").replace(/\r\n?/g, "\n").trim()
+              : Array.isArray(v) ? v.map(norm)
+              : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, norm(x)]))
+              : v;
+            const jcs = (v) => v === null || typeof v !== "object" ? JSON.stringify(v)
+              : Array.isArray(v) ? "[" + v.map(jcs).join(",") + "]"
+              : "{" + Object.keys(v).sort().map(k => JSON.stringify(k) + ":" + jcs(v[k])).join(",") + "}";
+            const canon = jcs({ content_hash_version: "1", schema_version: "1.0.0", data: norm(public_data), images: [] });
+            const computed = "sha256:" + crypto.createHash("sha256").update(canon, "utf8").digest("hex");
+            if (computed !== approval_hash) throw new Error(`G-10 hash mismatch: expected ${approval_hash}, got ${computed}`);
+
+            // 3. Full English body verification & mapping
+            const art = public_data.article;
+            const c = public_data.content;
+            if (!c || c.kind !== "update" || !c.quick_answer || !c.what_happened?.length || !c.impact_on_travellers?.length || !c.what_you_should_know?.length) {
+              throw new Error("Incomplete English body");
+            }
+            const sources = (public_data.sources && public_data.sources.length) ? public_data.sources : c.official_sources;
+            const primarySource = sources[0];
+            const approvalAt = public_data.approval.at.slice(0, 10);
+            const pref = String(art.prefecture || "").toLowerCase();
+            const area = ["osaka", "kyoto", "nara", "kansai"].includes(pref) ? pref : (pref === "hyogo" && String(art.area || "").includes("kobe") ? "kobe" : pref);
+            const validity = c.key_dates.type === "until"
+              ? { type: "until", ...(c.key_dates.valid_from ? { validFrom: c.key_dates.valid_from } : {}), validUntil: c.key_dates.valid_until }
+              : { type: "open", ...(c.key_dates.valid_from ? { validFrom: c.key_dates.valid_from } : {}), recheckBy: c.key_dates.recheck_by };
+            const aiQueries = Array.isArray(c.seo?.ai_queries) ? c.seo.ai_queries : String(art.ai_queries || "").split(";").map(s => s.trim()).filter(Boolean);
+            const updateArticle = {
+              kind: "update",
+              title: art.title_en,
+              slug: art.slug,
+              summary: art.summary_en,
+              category: art.topic,
+              area,
+              search: { intent: aiQueries[0] || art.title_en, primaryKeyword: c.seo?.primary_keyword || art.slug.replace(/-/g, " "), secondaryKeywords: aiQueries.slice(1) },
+              status: "published",
+              approval: { by: public_data.approval.by, at: approvalAt },
+              publishedAt: (art.published_at || approvalAt).slice(0, 10),
+              updatedAt: (art.updated_at || approvalAt).slice(0, 10),
+              verifiedAt: (art.last_verified_at || primarySource.checked_at || approvalAt).slice(0, 10),
+              source: { name: primarySource.name, url: primarySource.url },
+              validity,
+              quickAnswer: c.quick_answer,
+              content: { whatsChanged: c.what_happened, whoIsAffected: c.impact_on_travellers, whatTravelersShouldDo: c.what_you_should_know },
+              ...(art.cta_type === "FEATURED_TOUR" ? { cta: "featuredTour" } : art.cta_type === "PRIVATE_GUIDE" ? { cta: "privateGuide" } : {}),
+              related: Array.isArray(public_data.related_articles) ? public_data.related_articles : []
+            };
+
+            // slug and target_env go into a branch name and GITHUB_OUTPUT: strict format only
+            if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(String(updateArticle.slug || "")) || updateArticle.slug.length > 100) {
+              throw new Error("E-WF-SLUG-INVALID: slug must be lowercase kebab-case (max 100)");
+            }
+            const exploreDir = path.resolve("src/website-v1/content/explore");
+            const jsonPath = path.join(exploreDir, "hub-updates.json");
+            const existing = fs.existsSync(jsonPath) ? JSON.parse(fs.readFileSync(jsonPath, "utf8")) : [];
+            const idx = existing.findIndex(x => x.slug === updateArticle.slug);
+            if (idx >= 0) existing[idx] = updateArticle; else existing.push(updateArticle);
+            fs.writeFileSync(jsonPath, JSON.stringify(existing, null, 2) + "\n", "utf8");
+            fs.writeFileSync(path.join(exploreDir, "updates.ts"),
+              "import type { UpdateArticle } from \"./types\";\nimport hubUpdates from \"./hub-updates.json\";\n\nexport const UPDATE_ARTICLES: UpdateArticle[] = hubUpdates as UpdateArticle[];\n",
+              "utf8"
+            );
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `slug=${updateArticle.slug}\nhash=${computed}\napproval_at=${approvalAt}\ntarget_env=${target_env}\n`);
+          '
+
+      - name: Run website publish gate & SEO guard checks
+        run: bun run check:site
+
+      - name: Push branch and open Draft PR (never merges to main)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SLUG: ${{ steps.reflect.outputs.slug }}
+          HASH: ${{ steps.reflect.outputs.hash }}
+          APPROVAL_AT: ${{ steps.reflect.outputs.approval_at }}
+          TARGET_ENV: ${{ steps.reflect.outputs.target_env }}
+        run: |
+          BRANCH="hub-publish/${SLUG}"
+          git config user.name "connectrip-hub-bot"
+          git config user.email "connectrip-hub-bot@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add src/website-v1/content/explore/hub-updates.json src/website-v1/content/explore/updates.ts
+          if git diff --cached --quiet; then
+            echo "No changes to commit (idempotent)."
+            exit 0
+          fi
+          git commit -m "feat(explore): publish verified Hub update ${SLUG}"
+          git push -u origin "$BRANCH" --force-with-lease
+          if ! gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number' | grep -q '[0-9]'; then
+            gh pr create --draft --base main --head "$BRANCH" \
+              --title "[Hub Auto-Preview] Kansai Travel Updates: ${SLUG}" \
+              --body "Automatically generated from verified Content Hub public export (${TARGET_ENV}).\n\n- **Slug**: \`${SLUG}\`\n- **Approval Date**: \`${APPROVAL_AT}\`\n- **Approval Hash (RFC 8785 JCS SHA-256)**: \`${HASH}\`\n- **Source Authentication**: HMAC-SHA256 verified\n- **Security Gates**: G-10 hash verified, G-12 allowlist 0 problems, \`bun run check:site\` PASS.\n\n⚠️ Human review and explicit merge approval are required for production deployment."
+          fi
