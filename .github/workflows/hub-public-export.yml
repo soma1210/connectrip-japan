@@ -150,6 +150,10 @@ jobs:
               related: Array.isArray(public_data.related_articles) ? public_data.related_articles : []
             };
 
+            // slug and target_env go into a branch name and GITHUB_OUTPUT: strict format only
+            if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(String(updateArticle.slug || "")) || updateArticle.slug.length > 100) {
+              throw new Error("E-WF-SLUG-INVALID: slug must be lowercase kebab-case (max 100)");
+            }
             const exploreDir = path.resolve("src/website-v1/content/explore");
             const jsonPath = path.join(exploreDir, "hub-updates.json");
             const existing = fs.existsSync(jsonPath) ? JSON.parse(fs.readFileSync(jsonPath, "utf8")) : [];
